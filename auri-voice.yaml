@@ -247,6 +247,8 @@ switch:
     optimistic: true
     restore_mode: ALWAYS_OFF
     on_turn_off:
+      # This ring's 15 minutes are over.
+      - script.stop: stop_ringing_later
       # Disable stop wake word
       - micro_wake_word.disable_model: stop
       - script.execute: disable_repeat
@@ -278,9 +280,10 @@ switch:
       - script.execute: ring_timer
       # Refresh LED
       - script.execute: control_leds
-      # If 15 minutes have passed and the timer is still ringing, stop it.
-      - delay: 15min
-      - switch.turn_off: timer_ringing
+      # If 15 minutes have passed and it's still ringing, stop it. A script, so that each ring gets
+      # its own 15 minutes: a ring started again soon after one was stopped (an alarm's snooze)
+      # isn't cut short when the earlier ring's 15 minutes run out.
+      - script.execute: stop_ringing_later
   - platform: gpio
     pin: GPIO47
     id: internal_speaker_amp
@@ -1547,6 +1550,40 @@ script:
 
   # The wake word in one step: said while Auri is speaking (or listening), it stops the reply and
   # listens for the new request, so "Hey Auri, write it on a sticky note" works mid-reply.
+  # The wake word heard while idle (or while a ring was stopped by it): the wake sound, if it's on,
+  # then listening.
+  - id: start_listening
+    mode: single
+    parameters:
+      wake_word: string
+    then:
+      - if:
+          condition:
+            switch.is_on: wake_sound
+          then:
+            - script.execute:
+                id: play_sound
+                priority: true
+                sound_file: "wake_word_triggered_sound"
+            - delay: 350ms
+      # Tells Auri the user started this request (it resets the follow-up count).
+      - homeassistant.event:
+          event: esphome.auri_wake_word
+      - lambda: |-
+          id(va_started_at_ms) = millis();
+          id(va_early_retry_armed) = true;
+          id(va_early_retry_used) = false;
+      - voice_assistant.start:
+          wake_word: !lambda return wake_word;
+
+  # Stops a ring after 15 minutes (timer_ringing's on_turn_on starts it again for each ring, and
+  # on_turn_off stops it).
+  - id: stop_ringing_later
+    mode: restart
+    then:
+      - delay: 15min
+      - switch.turn_off: timer_ringing
+
   - id: restart_listening
     mode: single
     parameters:
@@ -1789,12 +1826,20 @@ micro_wake_word:
         condition:
           switch.is_off: master_mute_switch
         then:
-          # If a timer is ringing: Stop it, do not start the voice assistant (We can stop timer from voice!)
+          # If a timer or an alarm is ringing: stop it. "Stop" only stops it; the wake word also
+          # listens, so "Hey Auri, snooze" or "Hey Auri, add 5 minutes" works in one go.
           - if:
               condition:
                 switch.is_on: timer_ringing
               then:
                 - switch.turn_off: timer_ringing
+                - if:
+                    condition:
+                      lambda: return wake_word != "Stop";
+                    then:
+                      - script.execute:
+                          id: start_listening
+                          wake_word: !lambda return wake_word;
               # Stop voice assistant if running
               else:
                 - if:
@@ -1833,23 +1878,8 @@ micro_wake_word:
                                 id: external_media_player
                           # Start the voice assistant and play the wake sound, if enabled
                           else:
-                            - if:
-                                condition:
-                                  switch.is_on: wake_sound
-                                then:
-                                  - script.execute:
-                                      id: play_sound
-                                      priority: true
-                                      sound_file: "wake_word_triggered_sound"
-                                  - delay: 350ms
-                            # Tells Auri the user started this request (it resets the follow-up count).
-                            - homeassistant.event:
-                                event: esphome.auri_wake_word
-                            - lambda: |-
-                                id(va_started_at_ms) = millis();
-                                id(va_early_retry_armed) = true;
-                                id(va_early_retry_used) = false;
-                            - voice_assistant.start:
+                            - script.execute:
+                                id: start_listening
                                 wake_word: !lambda return wake_word;
 
 select:
